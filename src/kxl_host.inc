@@ -76,7 +76,7 @@ static void *xrun_reader(void *a)
                 for (int i = 1; i < n; i++) pthread_join(th[i], 0);
                 for (int i = 0; i < n; i++) e |= pt[i].e;
             }
-            pthread_mutex_lock(&r->mu); r->full[s] = 1; if (e) r->err = 1; pthread_cond_broadcast(&r->cv); pthread_mutex_unlock(&r->mu);
+            pthread_mutex_lock(&r->mu); if (e) r->err = 1; else r->full[s] = 1; pthread_cond_broadcast(&r->cv); pthread_mutex_unlock(&r->mu);
             if (e) return 0;
         }
     }
@@ -111,7 +111,7 @@ static int xl_gen(remote_handle64 h, const char *dir, const float *ctxin, int C,
     /* the time and label Linears on the CPU */
     float *tw0 = malloc(1280 * 320 * 4), *tb0 = malloc(1280 * 4), *tw2 = malloc(1280 * 1280 * 4), *tb2 = malloc(1280 * 4), *lw0 = malloc(1280 * 2816 * 4), *lb0 = malloc(1280 * 4), *lw2 = malloc(1280 * 1280 * 4), *lb2 = malloc(1280 * 4), lab[2][1280];
     uint64_t t_op[16] = { 0 };   /* the DSP time by op (unet.tab); set here, before any XFAIL can jump to xg_out, whose log reads it */
-    int started = 0; pthread_t rth;
+    int started = 0, rr_init = 0; pthread_t rth;
     /* the runs: cut where the next layer's weights would pass XRUNW or its parameters XRUNP */
     static int rk0[200], rk1[200]; static size_t rwo[200], rpo[200], rwn[200], rpn[200], rfw[200], rfp[200]; int nr = 0;
     static xrr_t rr; uint16_t *ZIN = 0, *OUTB = 0, *SK = 0; static uint32_t utab[4 + 7 * 200];
@@ -120,13 +120,14 @@ static int xl_gen(remote_handle64 h, const char *dir, const float *ctxin, int C,
         for (int k = 0; k < nt; k++)
         {
             const size_t wn = ((size_t)tw[k] + (size_t)lw[k] + 4095) & ~(size_t)4095, pn = (((size_t)tp[k] / 4 + (tab[k][0] == 1 ? 2 * (size_t)tab[k][2] : 0)) + 31) & ~(size_t)31;
+            if (wn > XRUNW || pn > XRUNP) { err = -3; goto xg_out; }
             if (wa + wn > XRUNW || pa + pn > XRUNP) { rk1[nr] = k; rwn[nr] = wa; rpn[nr] = pa; nr++; rk0[nr] = k; wa = pa = 0; }
             rwo[k] = wa; rpo[k] = pa; wa += wn; pa += pn;
             rfw[k] = k ? rfw[k - 1] + (size_t)tw[k - 1] : 0; rfp[k] = k ? rfp[k - 1] + (size_t)tp[k - 1] : 0;   /* where the layer sits in unet.w / unet.prm */
         }
         rk1[nr] = nt; rwn[nr] = wa; rpn[nr] = pa; nr++;
         memset(&rr, 0, sizeof(rr)); rr.fw = fw; rr.fp = fp; rr.tab = tab; rr.tw = tw; rr.tp = tp; rr.steps = steps; rr.nr = nr; rr.k0 = rk0; rr.k1 = rk1; rr.woff = rwo; rr.poff = rpo; rr.fow = rfw; rr.fop = rfp; rr.fl = fl; rr.lw = lw; rr.lo = lo; rr.np = XRP;
-        pthread_mutex_init(&rr.mu, 0); pthread_cond_init(&rr.cv, 0);
+        pthread_mutex_init(&rr.mu, 0); pthread_cond_init(&rr.cv, 0); rr_init = 1;
         for (int i = 0; i < 2; i++) { rr.w[i] = ralloc(XRUNW); rr.pr[i] = (float *)ralloc(XRUNP * 4); }
         ZIN = ralloc((size_t)2 * H * W * 32 * 2); OUTB = ralloc((size_t)2 * H * W * 64 * 2); SK = ralloc(2 * BIGA);
         LOG("sdxl runs: %d calls a step for %d layers", nr, nt);
@@ -219,6 +220,7 @@ xg_out:
     LOG("sdxl dsp by op (s): conv %.1f resnet %.1f down %.1f up %.1f norm+in %.1f transformer %.1f proj_out %.1f out %.1f", t_op[0] / 1e6, t_op[1] / 1e6, t_op[2] / 1e6,
         t_op[3] / 1e6, t_op[4] / 1e6, t_op[5] / 1e6, t_op[6] / 1e6, t_op[9] / 1e6);
     if (started) { pthread_mutex_lock(&rr.mu); rr.stop = 1; pthread_cond_broadcast(&rr.cv); pthread_mutex_unlock(&rr.mu); pthread_join(rth, 0); }
+    if (rr_init) { pthread_mutex_destroy(&rr.mu); pthread_cond_destroy(&rr.cv); }
     { for (int i = 0; i < 2; i++) { xreg(rr.w[i], XRUNW, 0); xreg(rr.pr[i], XRUNP * 4, 0); if (rr.w[i]) rpcmem_free(rr.w[i]); if (rr.pr[i]) rpcmem_free(rr.pr[i]); }
                 xreg(ZIN, (size_t)2 * H * W * 32 * 2, 0); xreg(OUTB, (size_t)2 * H * W * 64 * 2, 0); xreg(SK, 2 * BIGA, 0); if (ZIN) rpcmem_free(ZIN); if (OUTB) rpcmem_free(OUTB); if (SK) rpcmem_free(SK); }
     fclose(fw); fclose(fp); if (fl) fclose(fl);

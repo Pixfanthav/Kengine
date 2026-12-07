@@ -3,7 +3,13 @@
  * 32, so the row above is a whole number of tiles away); a tile's activation is made as it goes in (conv_fill), so nothing but the output leaves VTCM. */
 typedef struct { const uint16_t *x; uint32_t h, w, c; int dyr; } conv_arg_t;   /* dyr: 0 all nine neighbours, else only row dy = dyr - 2 (vd_conv's split) */
 /* these passes read each tile once from DDR: without a fetch ahead the misses are half their time (the norm passes of a 1024^2 picture, 1327 -> 664 ms on v81) */
-static inline void vk_pf(const void *p, size_t bytes) { Q6_l2fetch_AP((void *)p, ((uint64_t)8192 << 32) | ((uint64_t)8192 << 16) | (uint32_t)((bytes + 8191) / 8192)); }
+static inline void vk_pf(const void *p, size_t bytes)
+{
+    if (!bytes) return;
+    if (bytes <= 32768) { Q6_l2fetch_AP((void *)p, ((uint64_t)bytes << 32) | ((uint64_t)bytes << 16) | 1u); return; }
+    uint32_t h = (uint32_t)(bytes >> 11); if (h > 255) h = 255;
+    Q6_l2fetch_AP((void *)p, ((uint64_t)2048 << 32) | ((uint64_t)2048 << 16) | h);
+}
 /* the activation's block run of one neighbour for tile t: dy rows, dx columns away; past the picture 0 */
 static void conv_neighbour(const conv_arg_t *a, HVX_Vector *d, uint32_t t, int dy, int dx)
 {
@@ -122,7 +128,7 @@ static void vgn_stats(void *a_, uint32_t t0, uint32_t t1)
     for (uint32_t t = t0; t < t1; t++) for (uint32_t b = 0; b < cb; b++)
     {
         const HVX_Vector *v = (const HVX_Vector *)blk((uint16_t *)a->x, a->c, t, b); HVX_Vector e = Q6_V_vzero(), f = Q6_V_vzero();
-        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) vk_pf(blk((uint16_t *)a->x, a->c, t, b + 4), 8192);
+        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) vk_pf(blk((uint16_t *)a->x, a->c, t, b + 4), t + 1 < t1 || b + 8 <= cb ? 8192 : (size_t)(cb - b - 4) * BLK);
         for (int k = 0; k < 16; k++)
         {
             HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v[k], one); HVX_Vector lo = sfv(Q6_V_lo_W(p)), hi = sfv(Q6_V_hi_W(p));
@@ -140,7 +146,7 @@ static void vgn_tiles(void *a_, uint32_t t0, uint32_t t1)
     for (uint32_t t = t0; t < t1; t++) for (uint32_t b = 0; b < cb; b++)
     {
         const HVX_Vector *xi = (const HVX_Vector *)blk((uint16_t *)a->x, a->c, t, b); HVX_Vector *yo = (HVX_Vector *)blk(a->y, a->c, t, b);
-        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) vk_pf(blk((uint16_t *)a->x, a->c, t, b + 4), 8192);
+        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) vk_pf(blk((uint16_t *)a->x, a->c, t, b + 4), t + 1 < t1 || b + 8 <= cb ? 8192 : (size_t)(cb - b - 4) * BLK);
         for (int k = 0; k < 16; k++)
         {
             HVX_Vector n = hf(Q6_Vqf16_vmpy_VhfVhf(hf(Q6_Vqf16_vsub_VhfVhf(xi[k], a->mean[b])), a->rstd[b]));
@@ -185,7 +191,7 @@ static void vadd_tiles(void *a_, uint32_t t0, uint32_t t1)
     for (uint32_t t = t0; t < t1; t++) for (uint32_t b = 0; b < cb; b++)
     {
         HVX_Vector *y = (HVX_Vector *)blk(a->y, a->c, t, b); const HVX_Vector *x = a->x ? (const HVX_Vector *)blk((uint16_t *)a->x, a->c, t, b) : 0;
-        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) { vk_pf(blk(a->y, a->c, t, b + 4), 8192); if (x) vk_pf(blk((uint16_t *)a->x, a->c, t, b + 4), 8192); }
+        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) { const size_t pb = t + 1 < t1 || b + 8 <= cb ? 8192 : (size_t)(cb - b - 4) * BLK; vk_pf(blk(a->y, a->c, t, b + 4), pb); if (x) vk_pf(blk((uint16_t *)a->x, a->c, t, b + 4), pb); }
         for (int k = 0; k < 16; k++) y[k] = hf(Q6_Vqf16_vadd_VhfVhf(y[k], x ? x[k] : a->bv[b]));
     }
 }
@@ -304,7 +310,9 @@ static void va_kt(void *a_, uint32_t t0, uint32_t t1)
         uint16_t *p = a->x + (size_t)b * BH;
         for (uint32_t i = 0; i < 32; i++) for (uint32_t j = 0; j < i; j++)
         { uint16_t *u = p + (i / 2) * 64 + j * 2 + (i & 1), *v = p + (j / 2) * 64 + i * 2 + (j & 1); const uint16_t t = *u; *u = *v; *v = t; }
+        for (uint32_t off = 0; off < BLK; off += 64) Q6_dccleaninva_A((uint8_t *)p + off);
     }
+    __asm__ volatile("syncht" ::: "memory");
 }
 static void va_scale(void *a_, uint32_t t0, uint32_t t1)
 {
@@ -356,7 +364,7 @@ static void vd_attn(vd_t *d, uint32_t ch)
 {
     const uint32_t M = d->h * d->wd, cb = ch / 32, nk = M / 32; const size_t A = (size_t)M * ch;
     uint32_t SL = 512;   /* query rows a slab: as many as c's room after q, k, v, V's layout and the output holds scores for (K read 8x fewer times at 1024^2) */
-    if ((g_opt & OPT_VSL) && d->cap > 5 * A) { const size_t r = (d->cap - 5 * A) / M; SL = r >= M ? M : (uint32_t)(r & ~(size_t)511); if (SL < 512) SL = 512; if (SL > 4096) SL = 4096; }
+    if ((g_opt & OPT_VSL) && d->cap >= 5 * A + 512 * (size_t)M) { const size_t r = (d->cap - 5 * A) / M; SL = r >= M ? M : (uint32_t)(r & ~(size_t)511); if (SL < 512) SL = 512; if (SL > 4096) SL = 4096; }
     uint16_t *qb = d->c, *kb = qb + A, *vb = kb + A, *vw = vb + A, *ob = vw + A, *sb = ob + A; va_t va;
     vd_gn(d, d->a, d->b, ch, 1e-6f, 0);
     vd_conv(d, d->b, qb, ch, ch, 1); vd_conv(d, d->b, kb, ch, ch, 1); vd_conv(d, d->b, vb, ch, ch, 1);
@@ -473,11 +481,11 @@ static void vpr_tiles(void *a_, uint32_t t0, uint32_t t1)
 }
 int kblock_esr(remote_handle64 h_, const uint16_t *w, int wLen, const float *prm, int prmLen, const uint16_t *x, int xLen, uint16_t *scr, int scrLen, uint16_t *y, int yLen,
                int h, int wd, int vw, int n, uint32_t *times, int timesLen)
-{ g_need8 = 1;   /* VTCM laid out for 8 MB */
+{
     const size_t M = (size_t)h * wd;
     if (wd % 32 || (uint32_t)vw > (uint32_t)wd || n < 2 || (size_t)xLen < M * 32 || (size_t)yLen < M * 64 || (size_t)scrLen < 2 * M * 64 || timesLen < 4) return AEE_EBADPARM;
     (void)wLen; (void)prmLen; uint64_t t0 = HAP_perf_get_time_us();
-    eng_t eg; int err = eng_begin(&eg); if (err) return err;
+    g_need8 = 1; eng_t eg; int err = eng_begin(&eg); if (err) return err;
     g_wfmt = 0; g_vkv = 0; vd_t d; memset(&d, 0, sizeof(d)); d.w = w; d.p = prm; d.h = h; d.wd = wd; d.vw = vw; d.run = 1;
     uint16_t *a = scr, *c = scr + M * 64; const uint16_t *in = x; uint64_t tpr = 0;
     for (int i = 0; i < n; i++)
@@ -520,12 +528,12 @@ static void vdn_tiles(void *a_, uint32_t t0, uint32_t t1)
 /* x [h, wd x 32]: the picture in channels 0..2; y [h / 8, wd' x 32]: mean in channels 0..15, wd' the eighth's width up to a multiple of 32. scr: three images of 128 channels */
 int kblock_qenc(remote_handle64 h_, const uint16_t *w, int wLen, const float *prm, int prmLen, const uint16_t *x, int xLen, uint16_t *scr, int scrLen, uint16_t *y, int yLen,
                 int h, int wd, int vw, uint32_t *times, int timesLen)
-{ g_need8 = 1;   /* VTCM laid out for 8 MB */
+{
     const size_t M = (size_t)h * wd, part = M * 128; const uint32_t ow = ((uint32_t)vw / 8 + 31) & ~31u;
     if (wd % 32 || h % 8 || vw % 8 || (uint32_t)vw > (uint32_t)wd || (size_t)xLen < M * 32 || (size_t)yLen < (size_t)(h / 8) * ow * 32 || (size_t)scrLen < 3 * part || timesLen < 4) return AEE_EBADPARM;
     (void)wLen; (void)prmLen; const uint64_t t0 = HAP_perf_get_time_us();
-    eng_t eg; int err = eng_begin(&eg); if (err) return err;
-    g_wfmt = 0; g_vkv = 0; vd_t d; memset(&d, 0, sizeof(d)); d.w = w; d.p = prm; d.a = scr; d.b = scr + part; d.c = scr + 2 * part; d.h = h; d.wd = wd; d.vw = vw; d.run = 1; d.qw = 1;
+    g_need8 = 1; eng_t eg; int err = eng_begin(&eg); if (err) return err;
+    g_wfmt = 0; g_vkv = 0; vd_t d; memset(&d, 0, sizeof(d)); d.w = w; d.p = prm; d.a = scr; d.b = scr + part; d.c = scr + 2 * part; d.h = h; d.wd = wd; d.vw = vw; d.run = 1; d.qw = 1; d.cap = part;
     #define QE_SWAP { uint16_t *s_ = d.a; d.a = d.c; d.c = s_; }
     #define QE_DOWN(c_) { vd_conv(&d, d.a, d.c, (c_), (c_), 3); const uint32_t nw_ = (d.vw / 2 + 31) & ~31u; vdn_t da_ = { d.c, d.a, d.h, d.wd, nw_, (c_) }; const uint32_t nh_ = d.h / 2; tiles_parallel_range(vdn_tiles, &da_, 0, nh_ * (nw_ / 32)); d.h = nh_; d.wd = nw_; d.vw /= 2; vk_pad(d.a, d.h, d.wd, d.vw, (c_)); }
     vd_conv(&d, x, d.c, 32, 96, 3); QE_SWAP

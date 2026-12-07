@@ -7,9 +7,10 @@ to convey the resulting work without their source code. They are not part of thi
 
 Public sources of the engine's hardware details
 
-- The HMX instructions (src/hmx_k2.S) are of the forms that llama.cpp's ggml-hexagon backend uses
-  (ggml/src/ggml-hexagon/htp/hmx-utils.h, MIT License). src/hmx_words.S holds their encodings. The build needs no
-  Hexagon SDK.
+- The HMX instructions (src/hmx_k2.S) and the W8A8 integer scheme (2-plane output, u8 zp=128 activations,
+  per-column scale/bias, and Rudin-Shapiro FWHT-32 rotation) are of the forms that llama.cpp's ggml-hexagon
+  backend uses (ggml/src/ggml-hexagon/htp/hmx-utils.h, hmx-w8a8-utils.h, hmx-mm-w8a8-kernels.h, MIT License).
+  src/hmx_words.S holds their encodings. The build needs no Hexagon SDK.
 - The DMA descriptor format follows llama.cpp's ggml-hexagon/htp/dma-queue.h (MIT). The DSP power request, compute
   resource and thread calls (src/kdsp.h) are used with the same values as in llama.cpp's ggml-hexagon/htp (MIT).
 - The FastRPC values (src/kremote.h) are those of qualcomm/fastrpc (inc/remote.h, inc/rpcmem.h, inc/AEEStdErr.h;

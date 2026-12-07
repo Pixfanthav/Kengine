@@ -145,9 +145,9 @@ static __fp16 *lrun_linear(__fp16 *q, const setlib_t *libs, int nl, const char *
     return q;
 }
 /* the gains for one Linear, the block's base weights read the first time they are needed */
-static int lrun_mat_gains(const setlib_t *libs, int nl, const char *pre, const mat_t *mw, const char *dir, const char *bn, __fp16 *wb, const size_t *msz, int nmat, int fmt, int *wread, float *lg, float *lbs)
+static int lrun_mat_gains(const setlib_t *libs, int nl, const char *pre, const mat_t *mw, const char *dir, const char *bn, __fp16 *wb, const size_t *msz, const int *mk, int nmat, int fmt, int *wread, float *lg, float *lbs)
 {
-    if (!*wread && read_block16(dir, bn, wb, msz, nmat, fmt)) return -1;
+    if (!*wread && read_block16(dir, bn, wb, msz, mk, nmat, fmt)) return -1;
     *wread = 1; return lrun_gains(libs, nl, pre, mw, lg, lbs);
 }
 /* nLora's two passes over the blocks, a block per job: the ranks (a LoKr's QR), then the blob (the QR again, a DoRA's gains over
@@ -182,7 +182,7 @@ static void *nl_build_part(void *v)
         for (int m = 0; m < 10 && j->ret > 0; m++)
         {
             char pre[96]; snprintf(pre, sizeof(pre), "b%d_%s", i, LKEY[m]); const mat_t mw = { wb ? wb + woff : 0, LIN[m], LOUT[m], 0, 0, 1 }; woff += j->mats[m]; const int gl = j->dk[i * 10 + m]; t_lk = j->lk + (size_t)(i * 10 + m) * 16;
-            if (gl) { const int ge = lrun_mat_gains(j->libs, j->nl, pre, &mw, e->dir, bn, wb, j->mats, 10, e->fmt, &wread, lg, lbs); if (ge) { j->ret = ge; break; } }
+            if (gl) { const int ge = lrun_mat_gains(j->libs, j->nl, pre, &mw, e->dir, bn, wb, j->mats, LIN, 10, e->fmt, &wread, lg, lbs); if (ge) { j->ret = ge; break; } }
             q = lrun_linear(q, j->libs, j->nl, pre, LIN[m], LOUT[m], 1, 0, j->rk[i * 10 + m], gl, lg, lbs);
         }
     }
@@ -201,7 +201,7 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_Engine_nLora(JNIEnv *env, jclass cl, 
     free(e->lora); e->lora = 0;
     if (nl <= 0) return nl < 0 ? -4 : 0;
     const double t0 = nl_ms();
-    int *rk = malloc((size_t)e->nb * 10 * sizeof(int)), maxr = 0; char *dk = calloc((size_t)e->nb, 10); size_t *bsz = calloc((size_t)e->nb, sizeof(size_t)), lb = 0; size_t mats[10], nW = 0;
+    int *rk = calloc((size_t)e->nb * 10, sizeof(int)), maxr = 0; char *dk = calloc((size_t)e->nb, 10); size_t *bsz = calloc((size_t)e->nb, sizeof(size_t)), lb = 0; size_t mats[10], nW = 0;
     lk_t *lk = calloc((size_t)e->nb * 10 * 16, sizeof(lk_t));
     if (!rk || !dk || !bsz || !lk) { free(rk); free(dk); free(bsz); free(lk); return -3; }
     for (int m = 0; m < 10; m++) { mats[m] = (size_t)LIN[m] * LOUT[m]; nW += mats[m]; }
@@ -212,7 +212,7 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_Engine_nLora(JNIEnv *env, jclass cl, 
     free(bsz); const double t1 = nl_ms();
     int ret = maxr; uint16_t *blob = 0;
     /* the read buffers were made for 512 ranks everywhere; a full-rank set or a big LoKr may want more */
-    if (e->wroom < lb && maxr && maxr <= LR_MAX) { void *n0 = ralloc(wbytes(e->nW, e->fmt) + lb), *n1 = ralloc(wbytes(e->nW, e->fmt) + lb); if (!n0 || !n1) { if (n0) rpcmem_free(n0); if (n1) rpcmem_free(n1); ret = -3; goto out; } rpcmem_free(e->wb[0]); rpcmem_free(e->wb[1]); e->wb[0] = n0; e->wb[1] = n1; e->wroom = lb; }
+    if (e->wroom < lb && maxr && maxr <= LR_MAX) { void *n0 = ralloc(wbytes(e->nW, e->fmt) + lb), *n1 = ralloc(wbytes(e->nW, e->fmt) + lb); if (!n0 || !n1) { if (n0) rpcmem_free(n0); if (n1) rpcmem_free(n1); ret = -3; goto out; } rpcmem_free(e->wb[0]); rpcmem_free(e->wb[1]); e->wb[0] = n0; e->wb[1] = n1; e->wroom = lb; e->next_ready = 0; }
     if (maxr == 0) goto out;
     if (maxr > LR_MAX) { ret = -8; goto out; }
     blob = calloc((size_t)e->nb, lb);
@@ -224,7 +224,9 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_Engine_nLora(JNIEnv *env, jclass cl, 
 out:
     for (size_t i = 0; i < (size_t)e->nb * 10 * 16; i++) { free(lk[i].q1); free(lk[i].r1); free(lk[i].q2); free(lk[i].r2); }
     free(lk); free(rk); free(dk);
-    if (blob) { e->lora = blob; e->lbytes = lb; LOG("lora as it runs: %d LoRAs, up to %d ranks, %.1f MB a block, ranks %.1f s, blob %.1f s (%d threads)", nl, maxr, lb / 1048576.0, (t1 - t0) / 1e3, (nl_ms() - t1) / 1e3, NL_TH); }
+    if (blob) { if (e->kept_tried) { for (int i = 0; i < e->nkept; i++) { rpcmem_free(e->kept[i]); e->kept[i] = 0; } e->nkept = 0; e->kept_tried = 0; memset(e->kept_ok, 0, sizeof(e->kept_ok)); e->next_ready = 0; }
+                memset(e->kept_lora_ok, 0, sizeof(e->kept_lora_ok));
+                e->lora = blob; e->lbytes = lb; LOG("lora as it runs: %d LoRAs, up to %d ranks, %.1f MB a block, ranks %.1f s, blob %.1f s (%d threads)", nl, maxr, lb / 1048576.0, (t1 - t0) / 1e3, (nl_ms() - t1) / 1e3, NL_TH); }
     return ret;
 }
 
@@ -232,6 +234,47 @@ out:
  * Per block, per Linear (wq, wk, wv, attn gate, wo, mlp gate, up, down): B's columns in the engine's own row order (wq / wk head-permuted), down's A^T in quarters as its weights are stored.
  * Null with *lr_out < 0 saying why (as nLora's), or nothing for the blocks. */
 /* g_k2moss (kengine.c): the engine being opened is MOSS-Image's, set by nK2Open around the build */
+typedef struct { const setlib_t *libs; int nl, nb, t, *rk; char *dk; size_t *bsz, *msz, nWb, lb; const int *mk; int nmat, wfmt, anyd; const char *wdir, *bp; const char *const *kmats; const int *K8, *N8, *H8; uint16_t *blob; int err; lk_t *lk; } k2l_job_t;
+static void *k2l_rank_part(void *v)
+{
+    k2l_job_t *j = (k2l_job_t *)v;
+    for (int i = j->t; i < j->nb && !g_abort; i += NL_TH)
+    {
+        size_t bs = 0;
+        for (int m = 0; m < 8; m++)
+        {
+            if (!j->K8[m]) continue;
+            char pre[96]; snprintf(pre, sizeof(pre), "%s.%d.%s", j->bp, i, j->kmats[m]); int d = 0; t_lk = j->lk + (size_t)(i * 8 + m) * 16;
+            const int r = lrun_rank(j->libs, j->nl, pre, j->K8[m], j->N8[m], &d);
+            j->rk[i * 8 + m] = r; j->dk[i * 8 + m] = (char)d; bs += lrun_size(j->K8[m], j->N8[m], r, d);
+        }
+        j->bsz[i] = bs;
+    }
+    t_lk = 0; return 0;
+}
+static void *k2l_build_part(void *v)
+{
+    k2l_job_t *j = (k2l_job_t *)v; int anyd = 0;
+    for (int i = j->t; i < j->nb; i += NL_TH) for (int m = 0; m < 8; m++) if (j->dk[i * 8 + m]) anyd = 1;
+    __fp16 *wb = anyd ? malloc(j->nWb * 2) : 0; float *lg = anyd ? malloc((size_t)MAXN_L * 4) : 0, *lbs = anyd ? malloc((size_t)16 * MAXN_L * 4) : 0;
+    if (anyd && (!wb || !lg || !lbs)) j->err = -3;
+    for (int i = j->t; i < j->nb && !j->err; i += NL_TH)
+    {
+        if (g_abort) { j->err = -99; break; }
+        __fp16 *q = (__fp16 *)((uint8_t *)j->blob + (size_t)i * j->lb); int wread = 0; size_t woff = 0; char bn[64]; snprintf(bn, sizeof(bn), "weights_b%d.f16", i);
+        for (int m = 0; m < 8 && !j->err; m++)
+        {
+            if (!j->K8[m]) continue;
+            const int K = j->K8[m], N = j->N8[m], split = m == 7 ? 4 : 1, gl = j->dk[i * 8 + m];
+            char pre[96]; snprintf(pre, sizeof(pre), "%s.%d.%s", j->bp, i, j->kmats[m]); t_lk = j->lk + (size_t)(i * 8 + m) * 16;
+            const mat_t mw = { wb ? wb + woff : 0, K, N, 0, j->H8[m], split }; woff += (size_t)K * N;
+            if (gl) { const int ge = lrun_mat_gains(j->libs, j->nl, pre, &mw, j->wdir, bn, wb, j->msz, j->mk, j->nmat, j->wfmt, &wread, lg, lbs); if (ge) { j->err = ge; break; } }
+            q = lrun_linear(q, j->libs, j->nl, pre, K, N, split, j->H8[m], j->rk[i * 8 + m], gl, lg, lbs);
+        }
+        __atomic_fetch_add(&g_bake_done, 1, __ATOMIC_RELAXED);
+    }
+    free(wb); free(lg); free(lbs); t_lk = 0; return 0;
+}
 static uint16_t *k2_lora_build(const char *set, int nb, int *lr_out, size_t *bytes_out, const char *wdir)
 {
     static const char *kmats_k[8] = { "attn.wq", "attn.wk", "attn.wv", "attn.gate", "attn.wo", "mlp.gate", "mlp.up", "mlp.down" };
@@ -243,79 +286,101 @@ static uint16_t *k2_lora_build(const char *set, int nb, int *lr_out, size_t *byt
     const char *bp = g_k2moss ? "layers" : "blocks";
     *lr_out = 0; *bytes_out = 0;
     setlib_t libs[16]; const int nl = read_set(set, libs, 16); if (nl <= 0) return 0;
-    int *rk = malloc((size_t)nb * 8 * sizeof(int)), maxr = 0, anyd = 0, err = 0; char *dk = calloc((size_t)nb, 8); size_t lb = 0; if (!rk || !dk) { free(rk); free(dk); *lr_out = -3; return 0; }
-    for (int i = 0; i < nb; i++)
-    {
-        size_t bs = 0;
-        for (int m = 0; m < 8; m++)
-        {
-            if (!K8[m]) continue;
-            char pre[96]; snprintf(pre, sizeof(pre), "%s.%d.%s", bp, i, kmats[m]); int d = 0; const int r = lrun_rank(libs, nl, pre, K8[m], N8[m], &d);
-            rk[i * 8 + m] = r; dk[i * 8 + m] = (char)d; if (r > maxr) maxr = r; if (d) anyd = 1; bs += lrun_size(K8[m], N8[m], r, d);
-        }
-        if (bs > lb) lb = bs;
-    }
-    const int wfmt = wdir ? fmt_of(wdir) : 0; uint16_t *blob = 0; __fp16 *wb = 0; float *lg = 0, *lbs = 0; size_t msz[11], nWb = 0; int nmat = 0;
+    int *rk = calloc((size_t)nb * 8, sizeof(int)), maxr = 0, anyd = 0, err = 0; char *dk = calloc((size_t)nb, 8); size_t *bsz = calloc((size_t)nb, sizeof(size_t)), lb = 0;
+    lk_t *lk = calloc((size_t)nb * 8 * 16, sizeof(lk_t));
+    if (!rk || !dk || !bsz || !lk) { free(rk); free(dk); free(bsz); free(lk); *lr_out = -3; return 0; }
+    const double t0 = nl_ms();
+    pthread_t th[NL_TH]; k2l_job_t jb[NL_TH];
+    for (int t = 0; t < NL_TH; t++) { jb[t] = (k2l_job_t){ libs, nl, nb, t, rk, dk, bsz, 0, 0, 0, 0, 0, 0, 0, wdir, bp, kmats, K8, N8, H8, 0, 0, lk }; pthread_create(&th[t], 0, k2l_rank_part, &jb[t]); }
+    for (int t = 0; t < NL_TH; t++) pthread_join(th[t], 0);
+    for (int i = 0; i < nb; i++) { if (bsz[i] > lb) lb = bsz[i]; for (int m = 0; m < 8; m++) { if (rk[i * 8 + m] > maxr) maxr = rk[i * 8 + m]; if (dk[i * 8 + m]) anyd = 1; } }
+    free(bsz); const double t1 = nl_ms();
+    const int wfmt = wdir ? fmt_of(wdir) : 0; uint16_t *blob = 0; size_t msz[11], nWb = 0; int mk[11], nmat = 0;
+    if (g_abort) { err = -99; goto out; }
     if (maxr == 0) goto out;
     if (maxr > LR_MAX) { err = -8; goto out; }
     if (anyd && !wdir) { err = -6; goto out; }
-    if (anyd) { for (int m = 0; m < 7; m++) if (K8[m]) msz[nmat++] = (size_t)K8[m] * N8[m]; for (int q = 0; q < 4; q++) msz[nmat++] = (size_t)K8[7] / 4 * N8[7]; for (int m = 0; m < nmat; m++) nWb += msz[m]; wb = malloc(nWb * 2); lg = malloc((size_t)MAXN_L * 4); lbs = malloc((size_t)16 * MAXN_L * 4); }
+    if (anyd) { for (int m = 0; m < 7; m++) if (K8[m]) { msz[nmat] = (size_t)K8[m] * N8[m]; mk[nmat++] = K8[m]; } for (int q = 0; q < 4; q++) { msz[nmat] = (size_t)K8[7] / 4 * N8[7]; mk[nmat++] = K8[7] / 4; } for (int m = 0; m < nmat; m++) nWb += msz[m]; }
     blob = calloc((size_t)nb, lb);
-    if (!blob || (anyd && (!wb || !lg || !lbs))) { err = -3; goto out; }
+    if (!blob) { err = -3; goto out; }
     g_bake_done = 0;
-    for (int i = 0; i < nb && !err; i++)
-    {
-        __fp16 *q = (__fp16 *)((uint8_t *)blob + (size_t)i * lb); int wread = 0; size_t woff = 0; char bn[64]; snprintf(bn, sizeof(bn), "weights_b%d.f16", i);
-        for (int m = 0; m < 8 && !err; m++)
-        {
-            if (!K8[m]) continue;
-            const int K = K8[m], N = N8[m], split = m == 7 ? 4 : 1, gl = dk[i * 8 + m];
-            char pre[96]; snprintf(pre, sizeof(pre), "%s.%d.%s", bp, i, kmats[m]);
-            const mat_t mw = { wb ? wb + woff : 0, K, N, 0, H8[m], split }; woff += (size_t)K * N;
-            if (gl) { const int ge = lrun_mat_gains(libs, nl, pre, &mw, wdir, bn, wb, msz, nmat, wfmt, &wread, lg, lbs); if (ge) { err = ge; break; } }
-            q = lrun_linear(q, libs, nl, pre, K, N, split, H8[m], rk[i * 8 + m], gl, lg, lbs);
-        }
-        g_bake_done = i + 1;
-    }
+    for (int t = 0; t < NL_TH; t++) { jb[t] = (k2l_job_t){ libs, nl, nb, t, rk, dk, 0, msz, nWb, lb, mk, nmat, wfmt, anyd, wdir, bp, kmats, K8, N8, H8, blob, 0, lk }; pthread_create(&th[t], 0, k2l_build_part, &jb[t]); }
+    for (int t = 0; t < NL_TH; t++) pthread_join(th[t], 0);
+    for (int t = 0; t < NL_TH; t++) if (jb[t].err) err = jb[t].err;
 out:
-    free(rk); free(dk); free(wb); free(lg); free(lbs);
+    for (size_t i = 0; i < (size_t)nb * 8 * 16; i++) { free(lk[i].q1); free(lk[i].r1); free(lk[i].q2); free(lk[i].r2); }
+    free(lk); free(rk); free(dk);
     if (err) { free(blob); *lr_out = err; return 0; }
     if (!blob) return 0;
     *lr_out = maxr; *bytes_out = lb;
-    LOG("k2 lora as it runs: %d LoRAs, up to %d ranks, %.1f MB a block", nl, maxr, lb / 1048576.0);
+    LOG("k2 lora as it runs: %d LoRAs, up to %d ranks, %.1f MB a block, ranks %.1f s, blob %.1f s (%d threads)", nl, maxr, lb / 1048576.0, (t1 - t0) / 1e3, (nl_ms() - t1) / 1e3, NL_TH);
     return blob;
 }
 /* FLUX.2 Klein's blocks: per block per stream (double: the text, the image) q, k (B head-permuted), v, out, gate, up, down (A as three K = kD parts), from the files LoraImport.convertKlein writes: kb.d<i>.<stream>.<m> and kb.s<i>.<m>. */
-static uint16_t *klein_lora_build(const char *set, int nd, int nb, int kD, int *lr_out, size_t *bytes_out)
+typedef struct { const setlib_t *libs; int nl, nd, nb, kD, t, *rk, err; size_t *bsz, lb; const int *K7, *N7, *H7; uint16_t *blob; lk_t *lk; } kl_job_t;
+static void *kl_rank_part(void *v)
 {
-    static const char mn[7] = { 'q', 'k', 'v', 'o', 'g', 'u', 'd' }; const int K7[7] = { kD, kD, kD, kD, kD, kD, 3 * kD }, N7[7] = { kD, kD, kD, kD, 3 * kD, 3 * kD, kD }, H7[7] = { kD / 128, kD / 128, 0, 0, 0, 0, 0 };
-    *lr_out = 0; *bytes_out = 0;
-    setlib_t libs[16]; const int nl = read_set(set, libs, 16); if (nl <= 0) return 0;
-    int *rk = malloc((size_t)nb * 14 * sizeof(int)), maxr = 0; size_t lb = 0; char pre[96]; if (!rk) { *lr_out = -3; return 0; }
-    for (int i = 0; i < nb; i++)
+    static const char mn[7] = { 'q', 'k', 'v', 'o', 'g', 'u', 'd' };
+    kl_job_t *j = (kl_job_t *)v; char pre[96];
+    for (int i = j->t; i < j->nb && !j->err && !g_abort; i += NL_TH)
     {
         size_t bs = 0;
-        for (int s = 0; s < (i < nd ? 2 : 1); s++) for (int m = 0; m < 7; m++)
+        for (int s = 0; s < (i < j->nd ? 2 : 1) && !j->err; s++) for (int m = 0; m < 7; m++)
         {
-            if (i < nd) snprintf(pre, sizeof(pre), "kb.d%d.%d.%c", i, s, mn[m]); else snprintf(pre, sizeof(pre), "kb.s%d.%c", i - nd, mn[m]);
-            int d = 0; const int r = lrun_rank(libs, nl, pre, K7[m], N7[m], &d); if (d) { free(rk); *lr_out = -6; return 0; }
-            rk[i * 14 + s * 7 + m] = r; if (r > maxr) maxr = r; bs += lrun_size(K7[m], N7[m], r, 0);
+            if (i < j->nd) snprintf(pre, sizeof(pre), "kb.d%d.%d.%c", i, s, mn[m]); else snprintf(pre, sizeof(pre), "kb.s%d.%c", i - j->nd, mn[m]);
+            int d = 0; t_lk = j->lk + (size_t)(i * 14 + s * 7 + m) * 16;
+            const int r = lrun_rank(j->libs, j->nl, pre, j->K7[m], j->N7[m], &d);
+            if (d) { j->err = -6; break; }
+            j->rk[i * 14 + s * 7 + m] = r; bs += lrun_size(j->K7[m], j->N7[m], r, 0);
         }
-        if (bs > lb) lb = bs;
+        j->bsz[i] = bs;
     }
-    if (maxr == 0) { free(rk); return 0; }
-    if (maxr > LR_MAX) { free(rk); *lr_out = -8; return 0; }
-    uint16_t *blob = calloc((size_t)nb, lb); if (!blob) { free(rk); *lr_out = -3; return 0; }
-    for (int i = 0; i < nb; i++)
+    t_lk = 0; return 0;
+}
+static void *kl_build_part(void *v)
+{
+    static const char mn[7] = { 'q', 'k', 'v', 'o', 'g', 'u', 'd' };
+    kl_job_t *j = (kl_job_t *)v; char pre[96];
+    for (int i = j->t; i < j->nb && !g_abort; i += NL_TH)
     {
-        __fp16 *q = (__fp16 *)((uint8_t *)blob + (size_t)i * lb);
-        for (int s = 0; s < (i < nd ? 2 : 1); s++) for (int m = 0; m < 7; m++)
+        __fp16 *q = (__fp16 *)((uint8_t *)j->blob + (size_t)i * j->lb);
+        for (int s = 0; s < (i < j->nd ? 2 : 1); s++) for (int m = 0; m < 7; m++)
         {
-            if (i < nd) snprintf(pre, sizeof(pre), "kb.d%d.%d.%c", i, s, mn[m]); else snprintf(pre, sizeof(pre), "kb.s%d.%c", i - nd, mn[m]);
-            q = lrun_linear(q, libs, nl, pre, K7[m], N7[m], m == 6 ? 3 : 1, H7[m], rk[i * 14 + s * 7 + m], 0, 0, 0);
+            if (i < j->nd) snprintf(pre, sizeof(pre), "kb.d%d.%d.%c", i, s, mn[m]); else snprintf(pre, sizeof(pre), "kb.s%d.%c", i - j->nd, mn[m]);
+            t_lk = j->lk + (size_t)(i * 14 + s * 7 + m) * 16;
+            q = lrun_linear(q, j->libs, j->nl, pre, j->K7[m], j->N7[m], m == 6 ? 3 : 1, j->H7[m], j->rk[i * 14 + s * 7 + m], 0, 0, 0);
         }
     }
-    free(rk); *lr_out = maxr; *bytes_out = lb; LOG("klein lora as it runs: %d LoRAs, up to %d ranks", nl, maxr);
+    t_lk = 0; return 0;
+}
+static uint16_t *klein_lora_build(const char *set, int nd, int nb, int kD, int *lr_out, size_t *bytes_out)
+{
+    const int K7[7] = { kD, kD, kD, kD, kD, kD, 3 * kD }, N7[7] = { kD, kD, kD, kD, 3 * kD, 3 * kD, kD }, H7[7] = { kD / 128, kD / 128, 0, 0, 0, 0, 0 };
+    *lr_out = 0; *bytes_out = 0;
+    setlib_t libs[16]; const int nl = read_set(set, libs, 16); if (nl <= 0) return 0;
+    int *rk = calloc((size_t)nb * 14, sizeof(int)), maxr = 0, err = 0; size_t *bsz = calloc((size_t)nb, sizeof(size_t)), lb = 0;
+    lk_t *lk = calloc((size_t)nb * 14 * 16, sizeof(lk_t));
+    if (!rk || !bsz || !lk) { free(rk); free(bsz); free(lk); *lr_out = -3; return 0; }
+    pthread_t th[NL_TH]; kl_job_t jb[NL_TH];
+    for (int t = 0; t < NL_TH; t++) { jb[t] = (kl_job_t){ libs, nl, nd, nb, kD, t, rk, 0, bsz, 0, K7, N7, H7, 0, lk }; pthread_create(&th[t], 0, kl_rank_part, &jb[t]); }
+    for (int t = 0; t < NL_TH; t++) pthread_join(th[t], 0);
+    for (int t = 0; t < NL_TH; t++) if (jb[t].err) err = jb[t].err;
+    for (int i = 0; i < nb && !err; i++) { if (bsz[i] > lb) lb = bsz[i]; for (int k = 0; k < 14; k++) if (rk[i * 14 + k] > maxr) maxr = rk[i * 14 + k]; }
+    free(bsz);
+    uint16_t *blob = 0;
+    if (g_abort) err = -99;
+    if (err || maxr == 0) goto out;
+    if (maxr > LR_MAX) { err = -8; goto out; }
+    blob = calloc((size_t)nb, lb); if (!blob) { err = -3; goto out; }
+    for (int t = 0; t < NL_TH; t++) { jb[t] = (kl_job_t){ libs, nl, nd, nb, kD, t, rk, 0, 0, lb, K7, N7, H7, blob, lk }; pthread_create(&th[t], 0, kl_build_part, &jb[t]); }
+    for (int t = 0; t < NL_TH; t++) pthread_join(th[t], 0);
+    if (g_abort) err = -99;
+out:
+    for (size_t i = 0; i < (size_t)nb * 14 * 16; i++) { free(lk[i].q1); free(lk[i].r1); free(lk[i].q2); free(lk[i].r2); }
+    free(lk); free(rk);
+    if (err) { free(blob); *lr_out = err; return 0; }
+    if (!blob) return 0;
+    *lr_out = maxr; *bytes_out = lb; LOG("klein lora as it runs: %d LoRAs, up to %d ranks (%d threads)", nl, maxr, NL_TH);
     return blob;
 }
 /* the rank slots the open K2 engine runs its LoRAs with: 0 none, < 0 why the set could not be run as it goes (nLora's codes) */

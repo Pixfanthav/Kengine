@@ -114,7 +114,8 @@ static kte_t *kte_open(const char *dir)
     kte_t *e = calloc(1, sizeof(kte_t)); snprintf(e->dir, sizeof(e->dir), "%s", dir); e->fmt = fmt_of(dir);
     e->D = 2560; e->F = 9728; e->L = 35; e->H = 32; e->KV = 8; e->theta = 5000000.; e->nt = 12; for (int i = 0; i < 12; i++) e->taps[i] = 2 + 3 * i;
     {   char cp[600]; snprintf(cp, sizeof(cp), "%s/kte.txt", dir); FILE *cf = fopen(cp, "r");
-        if (cf) { if (fscanf(cf, "%d %d %d %d %d %lf %d", &e->D, &e->F, &e->L, &e->H, &e->KV, &e->theta, &e->nt) == 7 && e->nt <= KTNM) for (int i = 0; i < e->nt; i++) if (fscanf(cf, "%d", &e->taps[i]) != 1) e->nt = 0; fclose(cf); } }
+        if (cf) { if (fscanf(cf, "%d %d %d %d %d %lf %d", &e->D, &e->F, &e->L, &e->H, &e->KV, &e->theta, &e->nt) == 7 && e->nt >= 0 && e->nt <= KTNM) for (int i = 0; i < e->nt; i++) if (fscanf(cf, "%d", &e->taps[i]) != 1) e->nt = 0; fclose(cf); } }
+    if (e->D <= 0 || e->D > KTDM || e->nt < 0 || e->nt > KTNM) { free(e); return 0; }
     e->wl = kte_wbytes(e);
     e->wb[0] = ralloc(e->wl); e->wb[1] = ralloc(e->wl);
     if (!e->wb[0] || !e->wb[1]) { if (e->wb[0]) rpcmem_free(e->wb[0]); if (e->wb[1]) rpcmem_free(e->wb[1]); free(e); return 0; }

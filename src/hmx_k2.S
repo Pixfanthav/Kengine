@@ -1,5 +1,6 @@
-/* hmx_k2.S -- the engine's fp16 HMX routines. The HMX instructions are of the forms that llama.cpp's ggml-hexagon backend uses
- * (ggml/src/ggml-hexagon/htp/hmx-utils.h, MIT License); hmx_words.S holds their encodings.
+/* hmx_k2.S -- the engine's FP16 and W8A8 INT8 HMX routines. The HMX instructions and W8A8 2-plane / 4-bias-bank forms
+ * are of the forms that llama.cpp's ggml-hexagon backend uses (ggml/src/ggml-hexagon/htp/hmx-utils.h, hmx-w8a8-utils.h,
+ * hmx-mm-w8a8-kernels.h, MIT License); hmx_words.S holds their encodings.
  *
  * hmx_mpy_chunks: one [32 x K] x [K x 32] fp16 HMX product with K split into chunks that are accumulated before the result is
  * converted, so that K is not limited by what a single activation/weight load can take (under 1024).
@@ -274,3 +275,192 @@ hmx_mpy_chunks_lorad:
     jumpr R31
 }
 .size hmx_mpy_chunks_lorad, .-hmx_mpy_chunks_lorad
+
+/* W8A8 integer HMX 64-column 2-plane (hi + lo = 16-bit signed) and 4-bias-bank routines following llama.cpp ggml-hexagon
+ * htp/hmx-utils.h (hmx_cvt_ctrl, hmx_load_bias_bank), hmx-w8a8-utils.h, and hmx-mm-w8a8-kernels.h (MIT).
+ *   void hmx_i8_2p_64c(const uint8_t *act, const uint8_t *w64, uint32_t nb, uint8_t *out, const uint8_t *bias1024);
+ *   void hmx_i8_load_bias4(const uint8_t *bias1024);
+ *   void hmx_i8_2p_64c_b4(const uint8_t *act, const uint8_t *w64, uint32_t nb, uint8_t *out);
+ */
+.p2align 4
+.global hmx_i8_2p_64c
+.type hmx_i8_2p_64c, @function
+hmx_i8_2p_64c:
+{
+    mxclracc
+    R5 = #0x7e0
+    R9 = #32
+}
+{
+    R6 = #0x8001
+    R7 = #0x8002
+}
+.Lloop64:
+{
+    R8 = min(R2, R9)
+}
+{
+    R11 = asl(R8, #11)
+    R2 = sub(R2, R8)
+}
+{
+    R10 = add(R11, #-1)
+    P0 = cmp.gt(R2, #0)
+}
+{
+    activation.ub = mxmem(R0, R10):deep:cm
+    weight.b = mxmem(R1, R10):deep
+}
+{
+    R0 = add(R0, R11)
+    R1 = add(R1, R11)
+    if (P0) jump .Lloop64
+}
+{
+    bias = mxmem2(R4)
+    R4 = add(R4, #256)
+}
+{
+    cvt.ub = acc(R6)
+}
+{
+    mxmem(R3, R5):cm = cvt
+    R3 = add(R3, #2048)
+}
+{
+    bias = mxmem2(R4)
+    R4 = add(R4, #256)
+}
+{
+    cvt.ub = acc(R7)
+}
+{
+    mxmem(R3, R5):cm = cvt
+    R3 = add(R3, #2048)
+}
+{
+    bias = mxmem2(R4)
+    R4 = add(R4, #256)
+}
+{
+    cvt.ub = acc(R6)
+}
+{
+    mxmem(R3, R5):cm = cvt
+    R3 = add(R3, #2048)
+}
+{
+    bias = mxmem2(R4)
+}
+{
+    cvt.ub = acc(R7)
+}
+{
+    mxmem(R3, R5):cm = cvt
+}
+{
+    mxclracc.hf
+}
+{
+    jumpr R31
+}
+.size hmx_i8_2p_64c, .-hmx_i8_2p_64c
+
+.p2align 4
+.global hmx_i8_load_bias4
+.type hmx_i8_load_bias4, @function
+hmx_i8_load_bias4:
+{
+    R1 = add(R0, #257)
+    R2 = add(R0, #514)
+}
+{
+    R3 = add(R0, #771)
+    bias = mxmem2(R0)
+}
+{
+    bias = mxmem2(R1)
+}
+{
+    bias = mxmem2(R2)
+}
+{
+    bias = mxmem2(R3)
+}
+{
+    jumpr R31
+}
+.size hmx_i8_load_bias4, .-hmx_i8_load_bias4
+
+.p2align 4
+.global hmx_i8_2p_64c_b4
+.type hmx_i8_2p_64c_b4, @function
+hmx_i8_2p_64c_b4:
+{
+    mxclracc
+    R5 = #0x7e0
+    R9 = #32
+}
+{
+    R6 = #0x8001
+    R7 = #0x9002
+}
+{
+    R12 = #0xa001
+    R13 = #0xb002
+}
+.Lloop64b4:
+{
+    R8 = min(R2, R9)
+}
+{
+    R11 = asl(R8, #11)
+    R2 = sub(R2, R8)
+}
+{
+    R10 = add(R11, #-1)
+    P0 = cmp.gt(R2, #0)
+}
+{
+    activation.ub = mxmem(R0, R10):deep:cm
+    weight.b = mxmem(R1, R10):deep
+}
+{
+    R0 = add(R0, R11)
+    R1 = add(R1, R11)
+    if (P0) jump .Lloop64b4
+}
+{
+    cvt.ub = acc(R6)
+}
+{
+    mxmem(R3, R5):cm = cvt
+    R3 = add(R3, #2048)
+}
+{
+    cvt.ub = acc(R7)
+}
+{
+    mxmem(R3, R5):cm = cvt
+    R3 = add(R3, #2048)
+}
+{
+    cvt.ub = acc(R12)
+}
+{
+    mxmem(R3, R5):cm = cvt
+    R3 = add(R3, #2048)
+}
+{
+    cvt.ub = acc(R13)
+}
+{
+    mxmem(R3, R5):cm = cvt
+}
+{
+    mxclracc.hf
+}
+{
+    jumpr R31
+}
+.size hmx_i8_2p_64c_b4, .-hmx_i8_2p_64c_b4

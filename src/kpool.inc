@@ -36,7 +36,7 @@ static int worker_pool_init(worker_pool_context_t *ctx)
     qurt_mutex_init(&p->mu); qurt_sem_init_val(&p->sem, 0);
     qurt_sysenv_max_hthreads_t mh = { 0 }; qurt_sysenv_get_max_hw_threads(&mh);
     int n = (int)(mh.max_hthreads & 0xff); if (n < 2) n = 2; if (n > KP_MAXT) n = KP_MAXT;
-    const int units = qurt_hvx_get_units(); num_hvx128_contexts = (units >> 8) & 0xff; num_workers = n;
+    const int units = qurt_hvx_get_units(); num_hvx128_contexts = units > 0 ? ((units >> 8) & 0xff) : 2;
     const unsigned short pr = qurt_thread_get_priority(qurt_thread_get_id());
     for (int i = 0; i < n; i++)
     {
@@ -46,7 +46,9 @@ static int worker_pool_init(worker_pool_context_t *ctx)
         if (qurt_thread_create(&p->tid[i], &at, kp_main, p) != QURT_EOK) { free(p->stack[i]); p->stack[i] = 0; break; }
         p->nt = i + 1;
     }
-    *ctx = p; return p->nt ? 0 : AEE_EFAILED;
+    num_workers = (unsigned int)p->nt;
+    if (!p->nt) { qurt_mutex_destroy(&p->mu); qurt_sem_destroy(&p->sem); free(p); *ctx = 0; return AEE_EFAILED; }
+    *ctx = p; return 0;
 }
 static void worker_pool_deinit(worker_pool_context_t *ctx)
 {

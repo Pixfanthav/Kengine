@@ -29,15 +29,17 @@ static void af_fill(void *arg, uint8_t *v_act, uint32_t m0, uint32_t tiles)
 typedef struct { const uint16_t *x; uint16_t *y; uint32_t c; const HVX_Vector *a, *b; } as_t;
 static void as_tiles(void *a_, uint32_t t0, uint32_t t1)
 {
-    as_t *s = (as_t *)a_; const uint32_t cb = s->c / 32; const HVX_Vector half = splat_hf(0.5f), two = splat_hf(2.f);
+    as_t *s = (as_t *)a_; const uint32_t cb = s->c / 32; const HVX_Vector half = splat_hf(0.5f), two = splat_hf(2.f), amask = Q6_V_vsplat_R(0x7fff7fff), lim = splat_hf(1024.f);
     const HVX_Vector c1 = splat_hf(-19.7392088f), c2 = splat_hf(64.9393940f), c3 = splat_hf(-85.4568172f), c4 = splat_hf(60.2446432f), c5 = splat_hf(-26.4262625f), c6 = splat_hf(7.90353260f);
     for (uint32_t t = t0; t < t1; t++) for (uint32_t b = 0; b < cb; b++)
     {
         const HVX_Vector *xi = (const HVX_Vector *)blk((uint16_t *)s->x, s->c, t, b); HVX_Vector *yo = (HVX_Vector *)blk(s->y, s->c, t, b);
-        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) vk_pf(blk((uint16_t *)s->x, s->c, t, b + 4), 8192);
+        if (!(b & 3) && (t + 1 < t1 || b + 4 < cb)) vk_pf(blk((uint16_t *)s->x, s->c, t, b + 4), t + 1 < t1 || b + 8 <= cb ? 8192 : (size_t)(cb - b - 4) * BLK);
         for (int k = 0; k < 16; k++)
         {
             HVX_Vector ph = hf(Q6_Vqf16_vmpy_VhfVhf(xi[k], s->a[b]));
+            /* every fp16 value with |ph| >= 1024 is already an integer (fractional part 0), and clamping avoids int16 saturation at 32768 */
+            ph = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(lim, Q6_V_vand_VV(ph, amask)), ph, Q6_V_vzero());
             HVX_Vector f = hf(Q6_Vqf16_vsub_VhfVhf(ph, Q6_Vhf_equals_Vh(Q6_Vh_equals_Vhf(ph))));
             f = hf(Q6_Vqf16_vsub_VhfVhf(f, Q6_Vhf_equals_Vh(Q6_Vh_equals_Vhf(hf(Q6_Vqf16_vmpy_VhfVhf(f, two))))));
             const HVX_Vector u = hf(Q6_Vqf16_vmpy_VhfVhf(f, f));
@@ -61,8 +63,11 @@ static void ai_tiles(void *a_, uint32_t t0, uint32_t t1)
         uint16_t *d = blk(a->y, a->oc, tl, b);
         for (uint32_t i = 0; i < 32; i++)
         {
-            const uint32_t rp = tl * 32 + i + a->p, j = rp % a->s, t = rp / a->s; const uint16_t *pt = a->src + (size_t)j * a->M1 * a->oc;
-            const uint16_t *sr = blk((uint16_t *)pt, a->oc, t >> 5, b) + (size_t)(((t & 31) >> 1) * 64 + (t & 1)); uint16_t *dr = d + (size_t)((i >> 1) * 64 + (i & 1));
+            const uint32_t rp = tl * 32 + i + a->p, j = rp % a->s, t = rp / a->s;
+            uint16_t *dr = d + (size_t)((i >> 1) * 64 + (i & 1));
+            if (t >= a->M1) { for (int c = 0; c < 32; c++) dr[2 * c] = 0; continue; }
+            const uint16_t *pt = a->src + (size_t)j * a->M1 * a->oc;
+            const uint16_t *sr = blk((uint16_t *)pt, a->oc, t >> 5, b) + (size_t)(((t & 31) >> 1) * 64 + (t & 1));
             for (int c = 0; c < 32; c++) dr[2 * c] = sr[2 * c];
         }
     }
@@ -83,11 +88,11 @@ static void ad_prod(ad_t *d, const uint16_t *x, uint16_t *y, uint32_t rows, uint
 /* T0: the latent's frames; x: its 64 channels; scr: three equal signals. y: stage stop's output (stop < 0: the end) */
 int kblock_adec(remote_handle64 h_, const uint16_t *w, int wLen, const float *prm, int prmLen, const uint16_t *x, int xLen, uint16_t *scr, int scrLen, uint16_t *y, int yLen,
                 int T0, int stop, uint32_t *times, int timesLen)
-{ g_need8 = 1;   /* VTCM laid out for 8 MB */
+{
     static const uint16_t ST[6] = { 6, 5, 4, 4, 2, 2 }, CH[7] = { 2048, 1024, 512, 256, 128, 64, 64 }; static const uint8_t DIL[3] = { 1, 3, 9 };
     const size_t slot = (size_t)scrLen / 3;
-    if (timesLen < 8 || (size_t)xLen < (size_t)ad_m(T0) * 64) return AEE_EBADPARM;
-    eng_t eg; int err = eng_begin(&eg); if (err) return err;
+    if (T0 < 1 || timesLen < 8 || (size_t)xLen < (size_t)ad_m((uint32_t)T0) * 64) return AEE_EBADPARM;
+    g_need8 = 1; eng_t eg; int err = eng_begin(&eg); if (err) return err;
     g_wfmt = 0; g_tqk = 0; ad_t d = { w, prm }; uint16_t *buf[3] = { scr, scr + slot, scr + 2 * slot }; int cur = 0, skip = -1, k = 0; uint32_t T = (uint32_t)T0, c = 64;
     #define AD_NEXT() (cur != 0 && skip != 0 ? 0 : cur != 1 && skip != 1 ? 1 : 2)
     #define AD_STAGE() do { if (k++ == stop) goto out; } while (0)

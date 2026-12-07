@@ -21,13 +21,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <math.h>
 
 static int g_fd;
 static char *g_hdr;
 static uint64_t g_data0;
 static const char *g_pre = "";
-static int g_q = 0;                                   /* output format: 0 f16, 1 q8, 2 q4 */
+static int g_q = 0;                                   /* output format: 0 f16, 1 q8, 2 q4, 3 i8 */
 static const char *g_bundle = "";                        /* SDXL: the folder with the text encoders (clip_map.txt, ONNX files), "" none */
 
 typedef struct { int dtype; int64_t shape[4]; int nd; uint64_t off, end; } tinfo_t;   /* dtype: 0 bf16, 1 f16, 2 f32, 3 q8_0, 4 q4_0, 5 f8_e4m3, 6 f8_e5m2 */
@@ -53,7 +54,7 @@ static int gguf_open(void)
     for (uint64_t i = 0; i < nkv; i++)
     {
         char *k = rdstr(&pos); uint32_t ty; if (!k || rd(&ty, 4, &pos)) return -1;
-        if (!strcmp(k, "general.alignment") && ty == 4) { uint32_t a; if (rd(&a, 4, &pos)) return -1; align = a; } else if (skipval(ty, &pos)) return -1;
+        if (!strcmp(k, "general.alignment") && ty == 4) { uint32_t a; if (rd(&a, 4, &pos)) return -1; if (a) align = a; } else if (skipval(ty, &pos)) return -1;
         free(k);
     }
     g_gt = calloc(nt, sizeof(gt_t)); g_ngt = (int)nt;
@@ -118,9 +119,9 @@ static void fp8_f32(const uint8_t *r, float *f, size_t n, int e4m3, const char *
     {
         char sname[512]; snprintf(sname, sizeof(sname), "%.*s%s", (int)(w - name), name, sn[k]); tinfo_t st;
         if (find_tensor(sname, &st)) continue;
-        int64_t sr, sc; float *sv = read_f32(sname, &sr, &sc); const size_t ns = (size_t)(sr * sc);
+        int64_t sr, sc; float *sv = read_f32(sname, &sr, &sc); const size_t ns = sr > 0 && sc > 0 ? (size_t)(sr * sc) : 0;
         if (ns == 1) for (size_t i = 0; i < n; i++) f[i] *= sv[0];
-        else { const size_t row = n / ns; for (size_t i = 0; i < n; i++) f[i] *= sv[i / row]; }
+        else if (ns > 1 && ns <= n) { const size_t row = n / ns; for (size_t i = 0; i < n; i++) f[i] *= sv[i / row]; }
         free(sv); return;
     }
 }
@@ -128,7 +129,7 @@ static void fp8_f32(const uint8_t *r, float *f, size_t n, int e4m3, const char *
 /* the tensor as fp32 (n values) */
 static float *read_f32(const char *name, int64_t *rows, int64_t *cols)
 {
-    tinfo_t t; if (find_tensor(name, &t)) { fprintf(stderr, "missing %s%s\n", g_pre, name); exit(1); }
+    tinfo_t t = { 0 }; if (find_tensor(name, &t)) { fprintf(stderr, "missing %s%s\n", g_pre, name); exit(1); }
     size_t bytes = t.end - t.off, n = t.dtype == 3 ? bytes / 34 * 32 : t.dtype == 4 ? bytes / 18 * 32 : t.dtype >= 5 ? bytes : bytes / (t.dtype == 2 ? 4 : 2);
     uint8_t *raw = malloc(bytes); float *f = malloc(n * 4);
     if (pread(g_fd, raw, bytes, (off_t)(g_data0 + t.off)) != (ssize_t)bytes) { fprintf(stderr, "read %s failed\n", name); exit(1); }
@@ -144,7 +145,7 @@ static float *read_f32(const char *name, int64_t *rows, int64_t *cols)
     else if (t.dtype >= 5) fp8_f32(raw, f, n, t.dtype == 5, name);
     else { const __fp16 *h = (const __fp16 *)raw; for (size_t i = 0; i < n; i++) f[i] = (float)h[i]; }
     free(raw);
-    *rows = t.nd > 1 ? t.shape[0] : 1; *cols = t.nd > 1 ? t.shape[1] : t.shape[0];
+    *rows = t.nd > 1 ? t.shape[0] : 1; *cols = t.nd > 1 ? t.shape[1] : (t.nd == 1 ? t.shape[0] : 1);
     return f;
 }
 
@@ -197,9 +198,191 @@ static void *qb_part(void *a_)
     }
     return 0;
 }
+/* i8 (W8A8 HMX): Rudin-Shapiro FWHT-32 rotated per-column s8 weights in 64-col interleaved HMX layout + precomputed cs_raw / cs_adj / bias1024 */
+static const float I8_RS32[32] = {
+     1.f,  1.f,  1.f, -1.f,  1.f,  1.f, -1.f,  1.f,
+     1.f,  1.f,  1.f, -1.f, -1.f, -1.f,  1.f, -1.f,
+     1.f,  1.f,  1.f, -1.f,  1.f,  1.f, -1.f,  1.f,
+    -1.f, -1.f, -1.f,  1.f,  1.f,  1.f, -1.f,  1.f,
+};
+static void i8_fwht32(float v[32])
+{
+    for (int len = 1; len < 32; len <<= 1)
+        for (int i = 0; i < 32; i += len * 2)
+            for (int j = 0; j < len; j++) { float a = v[i + j], b = v[i + j + len]; v[i + j] = a + b; v[i + j + len] = a - b; }
+}
+static void i8_pack_col(const float *rot, float amax, int8_t *data, uint32_t *mg, int64_t g, int h, int c, int64_t nb)
+{
+    float d = amax / 127.f; if (d == 0.f) d = 1.f;
+    const float id = 1.f / d;
+    int32_t sum_w = 0, l1_w = 0;
+    for (int64_t kt = 0; kt < nb; kt++)
+    {
+        int8_t *blk = data + (((size_t)g * (size_t)nb + (size_t)kt) * 2 + (size_t)h) * 1024;
+        for (int kk = 0; kk < 32; kk++)
+        {
+            float fv = rot[kt * 32 + kk] * id;
+            int qv = fv > 127.f ? 127 : fv < -127.f ? -127 : (int)lrintf(fv);
+            blk[128 * (kk >> 2) + 4 * c + (kk & 3)] = (int8_t)qv;
+            sum_w += qv; l1_w += qv < 0 ? -qv : qv;
+        }
+    }
+    const uint32_t max_mag = (uint32_t)l1_w << 7;
+    int p = 17 - (max_mag ? __builtin_clz(max_mag) : 32); if (p < 0) p = 0;
+    const int32_t rnd = (1 << p) >> 1;
+    const int32_t ib = (32768 << p) + rnd - (sum_w << 7);
+    const float cs_adj = d * (float)(1u << p);
+    const int32_t s_hi = (16 - p) << 10, s_lo = (24 - p) << 10;
+    uint32_t du, cu; memcpy(&du, &d, 4); memcpy(&cu, &cs_adj, 4);
+    mg[h * 32 + c] = du; mg[64 + h * 32 + c] = cu;
+    const size_t base = 128 + (size_t)h * 128;
+    mg[base + 0 + c] = (uint32_t)s_hi; mg[base + 32 + c] = (uint32_t)ib;
+    mg[base + 64 + c] = (uint32_t)s_lo; mg[base + 96 + c] = (uint32_t)ib;
+}
+typedef struct { const float *w; int8_t *data; uint32_t *meta; int64_t K, N, g0, g1; } i8p_t;
+static void *i8_part(void *a_)
+{
+    i8p_t *A = (i8p_t *)a_; const int64_t K = A->K, nb = K / 32;
+    float *rot = malloc((size_t)K * 4);
+    for (int64_t g = A->g0; g < A->g1; g++)
+    {
+        uint32_t *mg = A->meta + (size_t)g * (size_t)nb * 32;
+        for (int h = 0; h < 2; h++)
+            for (int c = 0; c < 32; c++)
+            {
+                const float *src = A->w + (size_t)(g * 64 + h * 32 + c) * (size_t)K;
+                float amax = 0.f;
+                for (int64_t kt = 0; kt < nb; kt++)
+                {
+                    float v[32];
+                    for (int i = 0; i < 32; i++) v[i] = src[kt * 32 + i] * I8_RS32[i] * 0.125f;
+                    i8_fwht32(v);
+                    for (int i = 0; i < 32; i++) { rot[kt * 32 + i] = v[i]; float av = fabsf(v[i]); if (av > amax) amax = av; }
+                }
+                i8_pack_col(rot, amax, A->data, mg, g, h, c, nb);
+            }
+    }
+    free(rot); return 0;
+}
+/* --f16-to-i8: convert an existing fp16 engine folder's weights_b<i>.f16 blocks directly to i8 (same arithmetic as i8_part) */
+typedef struct { const __fp16 *src; int8_t *data; uint32_t *meta; int64_t K, N, g0, g1; } i8f_t;
+static void *i8_f16_part(void *a_)
+{
+    i8f_t *A = (i8f_t *)a_; const int64_t K = A->K, nb = K / 32;
+    float *rot = malloc((size_t)K * 4);
+    for (int64_t g = A->g0; g < A->g1; g++)
+    {
+        uint32_t *mg = A->meta + (size_t)g * (size_t)nb * 32;
+        for (int h = 0; h < 2; h++)
+        {
+            const __fp16 *strip = A->src + (size_t)(g * 2 + h) * (size_t)nb * 1024;
+            for (int c = 0; c < 32; c++)
+            {
+                float amax = 0.f;
+                for (int64_t kt = 0; kt < nb; kt++)
+                {
+                    const __fp16 *blk = strip + (size_t)kt * 1024 + 2 * c;
+                    float v[32];
+                    for (int kk = 0; kk < 32; kk++) v[kk] = (float)blk[32 * (kk & ~1) + (kk & 1)] * I8_RS32[kk] * 0.125f;
+                    i8_fwht32(v);
+                    for (int i = 0; i < 32; i++) { rot[kt * 32 + i] = v[i]; float av = fabsf(v[i]); if (av > amax) amax = av; }
+                }
+                i8_pack_col(rot, amax, A->data, mg, g, h, c, nb);
+            }
+        }
+    }
+    free(rot); return 0;
+}
+static int f16_to_i8_file(const char *in_p, const char *out_p, const int64_t (*shapes)[2], int nm, int threads)
+{
+    FILE *fi = fopen(in_p, "rb"); if (!fi) { perror(in_p); return 1; }
+    FILE *fo = fopen(out_p, "wb"); if (!fo) { perror(out_p); fclose(fi); return 1; }
+    int rc = 0;
+    for (int m = 0; m < nm; m++)
+    {
+        const int64_t K = shapes[m][0], N = shapes[m][1];
+        const size_t n = (size_t)K * (size_t)N;
+        __fp16 *src = malloc(n * 2); int8_t *data = malloc(n); uint32_t *meta = calloc(n / 64, 4);
+        if (!src || !data || !meta) { fprintf(stderr, "oom\n"); free(src); free(data); free(meta); rc = 2; break; }
+        if (fread(src, 2, n, fi) != n) { fprintf(stderr, "short read %s m=%d\n", in_p, m); free(src); free(data); free(meta); rc = 3; break; }
+        pthread_t th[16]; i8f_t jb[16]; int nt = threads > 16 ? 16 : threads; if (nt < 1) nt = 1;
+        const int64_t ng = N / 64;
+        for (int t = 0; t < nt; t++) { jb[t] = (i8f_t){ src, data, meta, K, N, ng * t / nt, ng * (t + 1) / nt }; pthread_create(&th[t], 0, i8_f16_part, &jb[t]); }
+        for (int t = 0; t < nt; t++) pthread_join(th[t], 0);
+        if (fwrite(data, 1, n, fo) != n || fwrite(meta, 1, n / 16, fo) != n / 16)
+        { perror(out_p); free(src); free(data); free(meta); rc = 5; break; }
+        free(src); free(data); free(meta);
+    }
+    fclose(fi);
+    if (fclose(fo) != 0 && !rc) { perror(out_p); rc = 5; }
+    if (rc) unlink(out_p);
+    return rc;
+}
+static int f16_i8_add(int64_t (*m)[2], int c, int64_t K, int64_t N) { m[c][0] = K; m[c][1] = N; return c + 1; }
+static int f16_i8_kstream(int64_t (*m)[2], int c, int64_t d)
+{ for (int i = 0; i < 4; i++) c = f16_i8_add(m, c, d, d); c = f16_i8_add(m, c, d, 3 * d); c = f16_i8_add(m, c, d, 3 * d); for (int i = 0; i < 3; i++) c = f16_i8_add(m, c, d, d); return c; }
+static int f16_to_i8_main(int argc, char **argv)
+{
+    if (argc < 3) { fprintf(stderr, "kconv --f16-to-i8 <anima|krea|moss|klein|klein9> <in dir> <out dir> [threads]\n"); return 1; }
+    const char *kind = argv[0], *in_dir = argv[1], *out_dir = argv[2];
+    int threads = argc > 3 ? atoi(argv[3]) : 4; if (threads < 1) threads = 1; if (threads > 16) threads = 16;
+    const int is_klein = !strcmp(kind, "klein") || !strcmp(kind, "klein9");
+    int nd = 0, ns = 0, nb = 28; int64_t kd = 0;
+    if (is_klein)
+    {
+        char p[1024]; snprintf(p, sizeof(p), "%s/klein.txt", in_dir); FILE *f = fopen(p, "r"); char w[16];
+        const int nr = f ? fscanf(f, "%15s %d %d %lld", w, &nd, &ns, (long long *)&kd) : 0;
+        if (f) fclose(f);
+        if (nr < 3 || nd < 0 || ns < 0 || nd + ns <= 0) { fprintf(stderr, "no klein.txt in %s\n", in_dir); return 1; }
+        if (kd <= 0) kd = (!strcmp(kind, "klein9") || nd == 8) ? 4096 : 3072;
+        nb = nd + ns;
+    }
+    else if (!strcmp(kind, "moss"))
+    {
+        nb = 0; for (;; nb++) { char p[1024]; struct stat s; snprintf(p, sizeof(p), "%s/weights_b%d.f16", in_dir, nb); if (stat(p, &s)) break; }
+        if (nb <= 0) { fprintf(stderr, "no weights_b0.f16 in %s\n", in_dir); return 1; }
+    }
+    else if (strcmp(kind, "anima") && strcmp(kind, "krea")) { fprintf(stderr, "unknown kind %s\n", kind); return 1; }
+    struct timeval a, b; gettimeofday(&a, 0);
+    for (int i = 0; i < nb; i++)
+    {
+        int64_t sh[32][2]; int c = 0;
+        if (!strcmp(kind, "anima")) { static const int64_t s[10][2] = { {2048,2048},{2048,2048},{2048,2048},{2048,2048},{2048,2048},{1024,2048},{1024,2048},{2048,2048},{2048,8192},{8192,2048} }; for (int k = 0; k < 10; k++) c = f16_i8_add(sh, c, s[k][0], s[k][1]); }
+        else if (!strcmp(kind, "krea")) { static const int64_t s[11][2] = { {6144,6144},{6144,1536},{6144,1536},{6144,6144},{6144,6144},{6144,16384},{6144,16384},{4096,6144},{4096,6144},{4096,6144},{4096,6144} }; for (int k = 0; k < 11; k++) c = f16_i8_add(sh, c, s[k][0], s[k][1]); }
+        else if (!strcmp(kind, "moss")) { for (int k = 0; k < 4; k++) c = f16_i8_add(sh, c, 3072, 3072); c = f16_i8_add(sh, c, 3072, 8192); c = f16_i8_add(sh, c, 3072, 8192); for (int k = 0; k < 4; k++) c = f16_i8_add(sh, c, 2048, 3072); }
+        else { c = f16_i8_kstream(sh, c, kd); if (i < nd) c = f16_i8_kstream(sh, c, kd); }
+        char ip[1024], op[1024], pp[1040];
+        snprintf(ip, sizeof(ip), "%s/weights_b%d.f16", in_dir, i); snprintf(op, sizeof(op), "%s/weights_b%d.f16", out_dir, i); snprintf(pp, sizeof(pp), "%s.part", op);
+        size_t want16 = 0, want8 = 0; for (int k = 0; k < c; k++) { const size_t n = (size_t)sh[k][0] * (size_t)sh[k][1]; want16 += n * 2; want8 += n + n / 16; }
+        struct stat st;
+        if (stat(ip, &st) || (size_t)st.st_size != want16)
+        { fprintf(stderr, "%s: %lld bytes, the %s shapes say %zu -- not converted\n", ip, stat(ip, &st) ? -1LL : (long long)st.st_size, kind, want16); return 4; }
+        if (stat(op, &st) == 0 && (size_t)st.st_size == want8) { printf("%s b%d skip\n", kind, i); fflush(stdout); continue; }
+        int rc = f16_to_i8_file(ip, pp, (const int64_t (*)[2])sh, c, threads);
+        if (rc) return rc;
+        if (rename(pp, op) != 0) { perror(op); unlink(pp); return 5; }
+        gettimeofday(&b, 0);
+        printf("%s b%d done (%.1fs)\n", kind, i, (b.tv_sec - a.tv_sec) + (b.tv_usec - a.tv_usec) / 1e6); fflush(stdout);
+    }
+    char fp[1024]; snprintf(fp, sizeof(fp), "%s/format.txt", out_dir);
+    FILE *f = fopen(fp, "w");
+    if (!f || fputs("i8\n", f) == EOF || fclose(f) != 0) { perror(fp); return 5; }
+    gettimeofday(&b, 0); printf("all %d blocks: %.1fs\n", nb, (b.tv_sec - a.tv_sec) + (b.tv_usec - a.tv_usec) / 1e6);
+    return 0;
+}
 /* one block matrix W [N x K] out to f: W^T in the layout, as fp16 or in the quantized format g_q */
 static void put(FILE *f, const float *w, int64_t N, int64_t K, int threads)
 {
+    if (g_q == 3)
+    {
+        const size_t n = (size_t)N * (size_t)K; int8_t *data = malloc(n); uint32_t *meta = calloc(n / 64, 4);
+        pthread_t th[64]; i8p_t ia[64]; if (threads > 64) threads = 64; if (threads < 1) threads = 1;
+        const int64_t ng = N / 64;
+        for (int t = 0; t < threads; t++) { ia[t] = (i8p_t){ w, data, meta, K, N, ng * t / threads, ng * (t + 1) / threads }; pthread_create(&th[t], 0, i8_part, &ia[t]); }
+        for (int t = 0; t < threads; t++) pthread_join(th[t], 0);
+        fwrite(data, 1, n, f); fwrite(meta, 1, n / 16, f);
+        free(data); free(meta); return;
+    }
     __fp16 *o = malloc((size_t)N * K * 2); layout(w, o, N, K, threads);
     if (!g_q) { fwrite(o, 2, (size_t)N * K, f); free(o); return; }
     const size_t nb = (size_t)N * K / 1024; uint8_t *data = malloc(g_q == 1 ? nb * 1024 : nb * 512); __fp16 *sc = malloc(nb * 32 * 2);
@@ -280,9 +463,24 @@ static int moss(const char *out, int threads)
         char p[1024]; snprintf(p, sizeof(p), "%s/moss_aux.f16", out); FILE *f = fopen(p, "wb");
         snprintf(p, sizeof(p), "%s/moss_aux.json", out); FILE *j = fopen(p, "w"); if (!f || !j) { perror(p); return 1; }
         fprintf(j, "{\"tensors\": {"); uint64_t off = 0; int first = 1;
-        /* every tensor of the header whose name (after the prefix) starts with one of those */
+        /* every tensor of the header (or GGUF table) whose name (after the prefix) starts with one of those */
         const size_t pl = strlen(g_pre);
-        for (const char *q = g_hdr; (q = strchr(q, '"')); )
+        if (g_gguf)
+        {
+            for (int gi = 0; gi < g_ngt; gi++)
+            {
+                const char *name = g_gt[gi].name; if (strncmp(name, g_pre, pl)) continue;
+                const char *nm = name + pl; int want = 0; for (size_t k = 0; k < sizeof(aux) / sizeof(aux[0]); k++) want |= !strncmp(nm, aux[k], strlen(aux[k]));
+                if (!want) continue;
+                tinfo_t t = g_gt[gi].t;
+                int64_t r, c; float *w = read_f32(nm, &r, &c); size_t n = (size_t)r * c;
+                __fp16 *h = malloc(n * 2); for (size_t k = 0; k < n; k++) h[k] = (__fp16)w[k]; fwrite(h, 2, n, f); free(h); free(w);
+                if (t.nd > 1) fprintf(j, "%s\"%s\": {\"shape\": [%lld, %lld], \"offset\": %llu}", first ? "" : ", ", nm, (long long)r, (long long)c, (unsigned long long)off);
+                else fprintf(j, "%s\"%s\": {\"shape\": [%lld], \"offset\": %llu}", first ? "" : ", ", nm, (long long)c, (unsigned long long)off);
+                first = 0; off += n * 2;
+            }
+        }
+        else for (const char *q = g_hdr; (q = strchr(q, '"')); )
         {
             const char *e = strchr(q + 1, '"'); if (!e) break;
             char name[256]; size_t nl = (size_t)(e - q - 1); if (nl >= sizeof(name)) { q = e + 1; continue; }
@@ -411,9 +609,11 @@ static int klein(const char *out, int threads)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "kconv <model.safetensors | model.gguf> <out dir> [threads] [f16 | q8 | q4] [bundle dir]\n"); return 1; }
+    if (argc >= 2 && !strcmp(argv[1], "--f16-to-i8")) return f16_to_i8_main(argc - 2, argv + 2);
+    if (argc < 3) { fprintf(stderr, "kconv <model.safetensors | model.gguf> <out dir> [threads] [f16 | q8 | q4 | i8] [bundle dir]\n"
+                                    "kconv --f16-to-i8 <anima|krea|moss|klein|klein9> <in dir> <out dir> [threads]\n"); return 1; }
     int threads = argc > 3 ? atoi(argv[3]) : 4; if (threads < 1) threads = 1; if (threads > 16) threads = 16;
-    g_q = 0; if (argc > 4) { if (!strcmp(argv[4], "q8")) g_q = 1; else if (!strcmp(argv[4], "q4")) g_q = 2; else if (strcmp(argv[4], "f16")) { fprintf(stderr, "unknown format %s (f16, q8 or q4)\n", argv[4]); return 1; } }
+    g_q = 0; if (argc > 4) { if (!strcmp(argv[4], "q8")) g_q = 1; else if (!strcmp(argv[4], "q4")) g_q = 2; else if (!strcmp(argv[4], "i8")) g_q = 3; else if (strcmp(argv[4], "f16")) { fprintf(stderr, "unknown format %s (f16, q8, q4 or i8)\n", argv[4]); return 1; } }
     if (argc > 5) g_bundle = argv[5];
     g_fd = open(argv[1], O_RDONLY); if (g_fd < 0) { perror(argv[1]); return 1; }
     char magic[4] = { 0 }; if (pread(g_fd, magic, 4, 0) != 4) { fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
@@ -425,7 +625,7 @@ int main(int argc, char **argv)
         g_hdr[hl] = 0; g_data0 = 8 + hl;
     }
     {   /* which format the block files are in, for the app (no file: f16) */
-        char p[1024]; snprintf(p, sizeof(p), "%s/format.txt", argv[2]); if (g_q) { FILE *f = fopen(p, "w"); if (f) { fputs(g_q == 1 ? "q8\n" : "q4\n", f); fclose(f); } } else unlink(p);
+        char p[1024]; snprintf(p, sizeof(p), "%s/format.txt", argv[2]); if (g_q) { FILE *f = fopen(p, "w"); if (f) { fputs(g_q == 1 ? "q8\n" : g_q == 2 ? "q4\n" : "i8\n", f); fclose(f); } } else unlink(p);
     }
     static const char *pres[] = { "model.diffusion_model.", "diffusion_model.", "net.", "" };
     tinfo_t t0; int found = 0;
@@ -438,7 +638,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4 && !found; i++) { g_pre = pres[i]; found = !find_tensor("blocks.0.mlp.layer1.weight", &t0); }
     if (!found) { fprintf(stderr, "no Anima blocks in %s\n", argv[1]); return 1; }
     int nb = 0; for (;; nb++) { char n[96]; tinfo_t t; snprintf(n, sizeof(n), "blocks.%d.mlp.layer1.weight", nb); if (find_tensor(n, &t)) break; }
-    printf("prefix '%s', %d blocks, dtype %s, out %s\n", g_pre, nb, t0.dtype == 0 ? "bf16" : t0.dtype == 1 ? "f16" : t0.dtype == 2 ? "f32" : t0.dtype == 3 ? "q8_0" : t0.dtype == 4 ? "q4_0" : t0.dtype == 5 ? "f8_e4m3" : "f8_e5m2", g_q == 1 ? "q8" : g_q == 2 ? "q4" : "f16");
+    printf("prefix '%s', %d blocks, dtype %s, out %s\n", g_pre, nb, t0.dtype == 0 ? "bf16" : t0.dtype == 1 ? "f16" : t0.dtype == 2 ? "f32" : t0.dtype == 3 ? "q8_0" : t0.dtype == 4 ? "q4_0" : t0.dtype == 5 ? "f8_e4m3" : "f8_e5m2", g_q == 1 ? "q8" : g_q == 2 ? "q4" : g_q == 3 ? "i8" : "f16");
     static const char *mats[10] = { "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj",
                                     "cross_attn.q_proj", "cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj",
                                     "mlp.layer1", "mlp.layer2" };

@@ -139,12 +139,12 @@ static int bake_set(const char *base, const char *set, const char *out, int nb, 
     setlib_t libs[16]; const int nl = read_set(set, libs, 16); if (nl < 0) return -4;
     static const char *kmats[8] = { "attn.wq", "attn.wk", "attn.wv", "attn.gate", "attn.wo", "mlp.gate", "mlp.up", "mlp.down" };
     static const int K8[8] = { KD, KD, KD, KD, KD, KD, KD, KF }, N8[8] = { KD, KKV, KKV, KD, KD, KF, KF, KD }, H8[8] = { 48, 12, 0, 0, 0, 0, 0, 0 };
-    const int nm = krea ? 8 : 10, nfile = krea ? 11 : 10; size_t msz[11], nW = 0;
-    if (krea) { for (int m = 0; m < 7; m++) msz[m] = (size_t)K8[m] * N8[m]; for (int q = 0; q < 4; q++) msz[7 + q] = (size_t)KF / 4 * KD; }
-    else for (int m = 0; m < 10; m++) msz[m] = (size_t)LIN[m] * LOUT[m];
+    const int nm = krea ? 8 : 10, nfile = krea ? 11 : 10; size_t msz[11], nW = 0; int mk[11];
+    if (krea) { for (int m = 0; m < 7; m++) { msz[m] = (size_t)K8[m] * N8[m]; mk[m] = K8[m]; } for (int q = 0; q < 4; q++) { msz[7 + q] = (size_t)KF / 4 * KD; mk[7 + q] = KF / 4; } }
+    else for (int m = 0; m < 10; m++) { msz[m] = (size_t)LIN[m] * LOUT[m]; mk[m] = LIN[m]; }
     for (int m = 0; m < nfile; m++) nW += msz[m];
     const int fmt = fmt_of(base); __fp16 *w = malloc(nW * 2); int used = 0, err = w ? 0 : -3;
-    if (fmt && !err) { char p[640]; snprintf(p, sizeof(p), "%s/format.txt", out); FILE *f = fopen(p, "w"); if (f) { fputs(fmt == 1 ? "q8\n" : "q4\n", f); fclose(f); } }
+    if (fmt && !err) { char p[640]; snprintf(p, sizeof(p), "%s/format.txt", out); FILE *f = fopen(p, "w"); if (f) { fputs(fmt == 1 ? "q8\n" : fmt == 2 ? "q4\n" : "i8\n", f); fclose(f); } }
     g_bake_done = 0;
     for (int i = 0; i < nb && !err; i++)
     {
@@ -155,7 +155,7 @@ static int bake_set(const char *base, const char *set, const char *out, int nb, 
             char s[640], d[640]; snprintf(s, sizeof(s), "%s/%s", base, n); snprintf(d, sizeof(d), "%s/%s", out, n); unlink(d);
             if (link(s, d) == 0 || symlink(s, d) == 0) { g_bake_done = i + 1; continue; }
         }
-        if (read_block16(base, n, w, msz, nfile, fmt)) { err = -1; break; }
+        if (read_block16(base, n, w, msz, mk, nfile, fmt)) { err = -1; break; }
         size_t off = 0;
         for (int m = 0; m < nm; m++)
         {
@@ -164,7 +164,7 @@ static int bake_set(const char *base, const char *set, const char *out, int nb, 
             else { mt = (mat_t){ w + off, LIN[m], LOUT[m], 0, 0, 1 }; snprintf(pre, sizeof(pre), "b%d_%s", i, LKEY[m]); }
             used += bake_mat(libs, nl, pre, &mt) > 0; off += (size_t)mt.K * mt.N;
         }
-        if (write_block16(out, n, w, msz, nfile, fmt)) err = -2;
+        if (write_block16(out, n, w, msz, mk, nfile, fmt)) err = -2;
         g_bake_done = i + 1;
     }
     free(w);
